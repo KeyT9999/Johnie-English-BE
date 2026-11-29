@@ -15,18 +15,27 @@ import {
   updateExam,
   updateUnit,
 } from '../services/exam.service.js';
-import { parseUploadedPdfExam } from '../services/pdfImport.service.js';
+import {
+  parseUploadedExamFile,
+  SUPPORTED_EXAM_EXTENSIONS,
+} from '../services/pdfImport.service.js';
 
 const router = Router();
 
-const pdfUpload = multer({
+const examFileUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 15 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
-    const isPdf =
-      file.mimetype === 'application/pdf' || file.originalname.toLowerCase().endsWith('.pdf');
-    if (!isPdf) {
-      cb(new HttpError(400, 'Chỉ chấp nhận file định dạng .PDF (tối đa 15MB).', 'INVALID_FILE_TYPE'));
+    const lower = file.originalname.toLowerCase();
+    const allowed = SUPPORTED_EXAM_EXTENSIONS.some((ext) => lower.endsWith(ext));
+    if (!allowed) {
+      cb(
+        new HttpError(
+          400,
+          'Chỉ hỗ trợ các định dạng .PDF, .DOCX, .DOC, .TXT, .MD, .RTF (tối đa 15MB).',
+          'INVALID_FILE_TYPE'
+        )
+      );
       return;
     }
     cb(null, true);
@@ -153,23 +162,41 @@ router.get('/tree', optionalAuth, async (req, res, next) => {
   }
 });
 
-// POST /api/exams/import-pdf — Teacher uploads a real PDF to extract editable Exam JSON
+// POST /api/exams/import-file (and /import-pdf alias) — Upload PDF, DOCX, DOC, TXT, MD, RTF to auto-fill Exam Builder
+const handleImportExamFile = async (
+  req: import('express').Request,
+  res: import('express').Response,
+  next: import('express').NextFunction
+) => {
+  try {
+    if (!req.file) {
+      throw new HttpError(
+        400,
+        'Vui lòng chọn file đề (.PDF, .DOCX, .DOC, .TXT, .MD) cần nhập.',
+        'FILE_REQUIRED'
+      );
+    }
+    const draft = await parseUploadedExamFile(req.file.buffer, req.file.originalname);
+    res.status(200).json({ success: true, data: { draft } });
+  } catch (err) {
+    next(err);
+  }
+};
+
+router.post(
+  '/import-file',
+  requireAuth,
+  requireRole('TEACHER'),
+  examFileUpload.single('file'),
+  handleImportExamFile
+);
+
 router.post(
   '/import-pdf',
   requireAuth,
   requireRole('TEACHER'),
-  pdfUpload.single('file'),
-  async (req, res, next) => {
-    try {
-      if (!req.file) {
-        throw new HttpError(400, 'Vui lòng chọn file PDF cần nhập.', 'FILE_REQUIRED');
-      }
-      const draft = await parseUploadedPdfExam(req.file.buffer, req.file.originalname);
-      res.status(200).json({ success: true, data: { draft } });
-    } catch (err) {
-      next(err);
-    }
-  }
+  examFileUpload.single('file'),
+  handleImportExamFile
 );
 
 // POST /api/exams/seed-sample — Teacher idempotently seeds the real 40-question GS 11 Unit 4 exam

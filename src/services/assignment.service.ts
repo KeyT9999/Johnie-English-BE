@@ -557,8 +557,34 @@ export async function startOrResumeAttempt(params: {
   } else if (params.examId) {
     const exam = await Exam.findById(assertObjectId(params.examId, 'Mã đề thi'));
     if (!exam) throw new HttpError(404, 'Không tìm thấy đề thi.', 'EXAM_NOT_FOUND');
+    if (params.role === 'TEACHER' && exam.teacherId.toString() !== params.studentId) {
+      throw new HttpError(
+        403,
+        'Bạn không có quyền mở đề thi của giáo viên khác.',
+        'FORBIDDEN_RESOURCE'
+      );
+    }
     if (exam.status !== 'PUBLISHED' && exam.teacherId.toString() !== params.studentId) {
       throw new HttpError(403, 'Đề thi này chưa được xuất bản.', 'EXAM_NOT_PUBLISHED');
+    }
+    if (params.role === 'STUDENT') {
+      const teacherClasses = await Classroom.find({
+        teacherId: exam.teacherId,
+        status: 'ACTIVE',
+      }).select('_id');
+      const enrolled =
+        teacherClasses.length > 0 &&
+        (await ClassMember.exists({
+          studentId: studentOid,
+          classId: { $in: teacherClasses.map((c) => c._id) },
+        }));
+      if (!enrolled) {
+        throw new HttpError(
+          403,
+          'Bạn cần tham gia lớp của giáo viên tạo đề này để làm bài.',
+          'NOT_ENROLLED_WITH_TEACHER'
+        );
+      }
     }
 
     const unit = await CurriculumUnit.findById(exam.unitId);

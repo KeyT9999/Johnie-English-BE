@@ -5,6 +5,7 @@ import { env } from '../config/env.js';
 import { User, type IUser, type UserRole } from '../models/User.js';
 import { RefreshToken } from '../models/RefreshToken.js';
 import { HttpError } from '../middlewares/error.middleware.js';
+import { isTeacherEmail } from './teacher.service.js';
 
 const googleClient = new OAuth2Client(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET);
 
@@ -126,7 +127,7 @@ export async function loginWithGoogle(params: {
   }
 
   const email = payload.email.toLowerCase();
-  const isWhitelistedTeacher = env.teacherEmailSet.has(email);
+  const isWhitelistedTeacher = await isTeacherEmail(email);
 
   let user = await User.findOne({
     $or: [{ googleId: payload.sub }, { email }],
@@ -207,8 +208,8 @@ export async function rotateRefreshToken(params: {
     throw new HttpError(401, 'Tài khoản không khả dụng.', 'USER_UNAVAILABLE');
   }
 
-  // Keep whitelisted teacher emails automatically synced even on refresh
-  if (env.teacherEmailSet.has(user.email.toLowerCase()) && user.role !== 'TEACHER') {
+  // Keep teacher emails (env + MongoDB teacher_invites) automatically synced even on refresh
+  if ((await isTeacherEmail(user.email)) && user.role !== 'TEACHER') {
     user.role = 'TEACHER';
     await user.save();
   }

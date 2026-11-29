@@ -13,6 +13,15 @@ const envSchema = z.object({
   JWT_ACCESS_EXPIRES_IN: z.string().default('15m'),
   JWT_REFRESH_EXPIRES_DAYS: z.coerce.number().int().positive().default(14),
   TEACHER_EMAILS: z.string().default(''),
+  DEEPSEEK_API_KEY: z.string().optional().default(''),
+  DEEPSEEK_API_BASE: z.string().optional().default('https://api.deepseek.com'),
+  DEEPSEEK_MODEL: z.string().optional().default('deepseek-chat'),
+  SILICONFLOW_API_KEY: z.string().optional().default(''),
+  SILICONFLOW_API_BASE: z.string().optional().default('https://api.siliconflow.com/v1'),
+  SILICONFLOW_MODEL: z.string().optional().default('deepseek-ai/DeepSeek-V3'),
+  XKIRO_API_KEY: z.string().optional().default(''),
+  XKIRO_API_BASE: z.string().optional().default('https://api.xkiro.com/v1'),
+  XKIRO_MODEL: z.string().optional().default('cohere/command-a'),
 });
 
 const parsed = envSchema.safeParse(process.env);

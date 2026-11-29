@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import mongoose, { Types } from 'mongoose';
 import { GRADE_LEVELS, getGradeMeta, type GradeLevelCode } from '../config/grades.js';
 import { CurriculumUnit, type ICurriculumUnit } from '../models/Unit.js';
+import { Classroom } from '../models/Class.js';
+import { ClassMember } from '../models/ClassMember.js';
 import {
   Exam,
   type ExamStatus,
@@ -9,12 +11,14 @@ import {
   type IExamQuestion,
   type IExamSection,
 } from '../models/Exam.js';
-import type { UserRole } from '../models/User.js';
+import { User, type UserRole } from '../models/User.js';
 import { HttpError } from '../middlewares/error.middleware.js';
 import { GS11_UNIT4_SEED } from '../data/gs11Unit4Seed.js';
 
 export interface UnitDto {
   id: string;
+  teacherId?: string;
+  teacherName?: string;
   gradeCode: GradeLevelCode;
   gradeLabel: string;
   unitNumber: number;
@@ -27,6 +31,8 @@ export interface UnitDto {
 
 export interface ExamSummaryDto {
   id: string;
+  teacherId?: string;
+  teacherName?: string;
   gradeCode: GradeLevelCode;
   gradeLabel: string;
   unitId: string;
@@ -63,10 +69,16 @@ function generateExamCode(gradeCode: GradeLevelCode, unitNumber: number): string
   return `${shortGrade}-U${unitNumber}-${rand}`;
 }
 
-function toUnitDto(unit: ICurriculumUnit, examCount: number): UnitDto {
+function toUnitDto(
+  unit: ICurriculumUnit,
+  examCount: number,
+  teacherName?: string
+): UnitDto {
   const meta = getGradeMeta(unit.gradeCode);
   return {
     id: unit._id.toString(),
+    teacherId: unit.teacherId.toString(),
+    ...(teacherName ? { teacherName } : {}),
     gradeCode: unit.gradeCode,
     gradeLabel: meta?.label ?? unit.gradeCode,
     unitNumber: unit.unitNumber,
@@ -78,10 +90,16 @@ function toUnitDto(unit: ICurriculumUnit, examCount: number): UnitDto {
   };
 }
 
-function toExamSummaryDto(exam: IExam, unit?: ICurriculumUnit | null): ExamSummaryDto {
+function toExamSummaryDto(
+  exam: IExam,
+  unit?: ICurriculumUnit | null,
+  teacherName?: string
+): ExamSummaryDto {
   const meta = getGradeMeta(exam.gradeCode);
   return {
     id: exam._id.toString(),
+    teacherId: exam.teacherId.toString(),
+    ...(teacherName ? { teacherName } : {}),
     gradeCode: exam.gradeCode,
     gradeLabel: meta?.label ?? exam.gradeCode,
     unitId: exam.unitId.toString(),
@@ -172,28 +190,68 @@ export async function getExamLibraryTree(viewer?: { userId: string; role: UserRo
     };
   }
 
-  // Student or Guest: show PUBLISHED exams and their parent units
-  const publishedExams = await Exam.find({ status: 'PUBLISHED' }).sort({ createdAt: -1 });
-  const unitIds = [...new Set(publishedExams.map((e) => e.unitId.toString()))].map(
-    (id) => new Types.ObjectId(id)
-  );
-  const units =
-    unitIds.length > 0
-      ? await CurriculumUnit.find({ _id: { $in: unitIds } }).sort({ gradeCode: 1, unitNumber: 1 })
-      : [];
+  // Student: strictly show PUBLISHED exams & units belonging to teachers of the classes this student has joined
+  if (viewer?.role === 'STUDENT') {
+    const studentOid = assertObjectId(viewer.userId, 'Mã học sinh');
+    const memberships = await ClassMember.find({ studentId: studentOid }).select('classId');
+    if (memberships.length === 0) {
+      return { grades: GRADE_LEVELS, units: [], exams: [] };
+    }
 
-  const unitMap = new Map(units.map((u) => [u._id.toString(), u]));
-  const countByUnit = new Map<string, number>();
-  publishedExams.forEach((ex) => {
-    const uid = ex.unitId.toString();
-    countByUnit.set(uid, (countByUnit.get(uid) ?? 0) + 1);
-  });
+    const classes = await Classroom.find({
+      _id: { $in: memberships.map((m) => m.classId) },
+      status: 'ACTIVE',
+    }).select('teacherId');
 
-  return {
-    grades: GRADE_LEVELS,
-    units: units.map((u) => toUnitDto(u, countByUnit.get(u._id.toString()) ?? 0)),
-    exams: publishedExams.map((ex) => toExamSummaryDto(ex, unitMap.get(ex.unitId.toString()))),
-  };
+    const teacherIds = [...new Set(classes.map((c) => c.teacherId.toString()))].map(
+      (id) => new Types.ObjectId(id)
+    );
+    if (teacherIds.length === 0) {
+      return { grades: GRADE_LEVELS, units: [], exams: [] };
+    }
+
+    const [publishedExams, teacherDocs] = await Promise.all([
+      Exam.find({ status: 'PUBLISHED', teacherId: { $in: teacherIds } }).sort({ createdAt: -1 }),
+      User.find({ _id: { $in: teacherIds } }).select('fullName'),
+    ]);
+
+    const teacherNameMap = new Map(teacherDocs.map((t) => [t._id.toString(), t.fullName]));
+    const unitIds = [...new Set(publishedExams.map((e) => e.unitId.toString()))].map(
+      (id) => new Types.ObjectId(id)
+    );
+    const units =
+      unitIds.length > 0
+        ? await CurriculumUnit.find({ _id: { $in: unitIds } }).sort({ gradeCode: 1, unitNumber: 1 })
+        : [];
+
+    const unitMap = new Map(units.map((u) => [u._id.toString(), u]));
+    const countByUnit = new Map<string, number>();
+    publishedExams.forEach((ex) => {
+      const uid = ex.unitId.toString();
+      countByUnit.set(uid, (countByUnit.get(uid) ?? 0) + 1);
+    });
+
+    return {
+      grades: GRADE_LEVELS,
+      units: units.map((u) =>
+        toUnitDto(
+          u,
+          countByUnit.get(u._id.toString()) ?? 0,
+          teacherNameMap.get(u.teacherId.toString())
+        )
+      ),
+      exams: publishedExams.map((ex) =>
+        toExamSummaryDto(
+          ex,
+          unitMap.get(ex.unitId.toString()),
+          teacherNameMap.get(ex.teacherId.toString())
+        )
+      ),
+    };
+  }
+
+  // Unauthenticated guest: do not expose private teacher exams
+  return { grades: GRADE_LEVELS, units: [], exams: [] };
 }
 
 export async function createUnit(params: {
@@ -313,8 +371,37 @@ export async function getExamById(
   const isOwnerTeacher =
     viewer?.role === 'TEACHER' && exam.teacherId.toString() === viewer.userId;
 
+  if (viewer?.role === 'TEACHER' && !isOwnerTeacher) {
+    throw new HttpError(
+      403,
+      'Bạn không có quyền xem hoặc chỉnh sửa đề thi thuộc giáo viên khác.',
+      'FORBIDDEN_RESOURCE'
+    );
+  }
+
   if (exam.status !== 'PUBLISHED' && !isOwnerTeacher) {
     throw new HttpError(403, 'Đề thi này đang ở chế độ nháp.', 'EXAM_NOT_PUBLISHED');
+  }
+
+  if (viewer?.role === 'STUDENT') {
+    const studentOid = assertObjectId(viewer.userId, 'Mã học sinh');
+    const teacherClasses = await Classroom.find({
+      teacherId: exam.teacherId,
+      status: 'ACTIVE',
+    }).select('_id');
+    const enrolled =
+      teacherClasses.length > 0 &&
+      (await ClassMember.exists({
+        studentId: studentOid,
+        classId: { $in: teacherClasses.map((c) => c._id) },
+      }));
+    if (!enrolled) {
+      throw new HttpError(
+        403,
+        'Bạn cần tham gia lớp của giáo viên này để mở đề thi.',
+        'NOT_ENROLLED_WITH_TEACHER'
+      );
+    }
   }
 
   const unit = await CurriculumUnit.findById(exam.unitId);

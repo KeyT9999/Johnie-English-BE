@@ -71,7 +71,7 @@ export async function getTeacherDashboard(teacherId: string) {
         attemptId: a._id.toString(),
         examTitle: a.examTitle,
         className: cls?.name ?? 'Luyện tập',
-        studentName: stu?.fullName ?? 'Học sinh',
+        studentName: a.studentFullName || stu?.fullName || 'Học sinh',
         studentEmail: stu?.email ?? '',
         studentAvatar: stu?.avatar ?? null,
         score10: a.score10,
