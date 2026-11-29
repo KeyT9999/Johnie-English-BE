@@ -19,6 +19,7 @@ export interface IQuestionGrade {
 
 export interface IAttempt extends Document {
   studentId: Types.ObjectId;
+  studentFullName: string;
   assignmentId: Types.ObjectId | null;
   classId: Types.ObjectId | null;
   examId: Types.ObjectId;
@@ -75,6 +76,11 @@ const attemptSchema = new Schema<IAttempt>(
       ref: 'User',
       required: true,
       index: true,
+    },
+    studentFullName: {
+      type: String,
+      default: '',
+      trim: true,
     },
     assignmentId: {
       type: Schema.Types.ObjectId,

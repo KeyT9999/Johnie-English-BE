@@ -9,6 +9,7 @@ import {
   loginWithGoogle,
   revokeRefreshToken,
   rotateRefreshToken,
+  updateUserProfile,
 } from '../services/auth.service.js';
 
 const router = Router();
@@ -30,6 +31,21 @@ const authLimiter = rateLimit({
 
 const googleLoginSchema = z.object({
   credential: z.string().min(20, 'Thiếu Google ID token'),
+});
+
+const updateProfileSchema = z.object({
+  fullName: z.string().trim().min(2, 'Họ và tên phải có ít nhất 2 ký tự').max(100).optional(),
+  profile: z
+    .object({
+      phone: z.string().trim().max(25).nullable().optional(),
+      dateOfBirth: z.string().trim().max(20).nullable().optional(),
+      grade: z.coerce.number().int().min(1).max(12).nullable().optional(),
+      className: z.string().trim().max(40).nullable().optional(),
+      school: z.string().trim().max(150).nullable().optional(),
+      targetBand: z.string().trim().max(80).nullable().optional(),
+      bio: z.string().trim().max(500).nullable().optional(),
+    })
+    .optional(),
 });
 
 function setRefreshCookie(res: Response, token: string, expiresAt: Date): void {
@@ -126,6 +142,21 @@ router.get('/me', requireAuth, async (req, res, next) => {
     const user = await getUserById(req.authUser!.sub);
     res.status(200).json({
       success: true,
+      data: { user },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PATCH /api/auth/profile — Update current authenticated user's profile (name, school, class, phone, etc.)
+router.patch('/profile', requireAuth, async (req, res, next) => {
+  try {
+    const body = updateProfileSchema.parse(req.body);
+    const user = await updateUserProfile(req.authUser!.sub, body);
+    res.status(200).json({
+      success: true,
+      message: 'Đã cập nhật thông tin cá nhân thành công.',
       data: { user },
     });
   } catch (err) {

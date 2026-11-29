@@ -36,6 +36,7 @@ const statusSchema = z.object({
 const startAttemptSchema = z.object({
   assignmentId: z.string().optional(),
   examId: z.string().optional(),
+  studentFullName: z.string().trim().min(2, 'Vui lòng nhập đầy đủ họ và tên').max(100).optional(),
 });
 
 const answerItemSchema = z.object({
@@ -149,6 +150,7 @@ attemptRouter.post('/start', requireAuth, async (req, res, next) => {
       role: req.authUser!.role,
       assignmentId: body.assignmentId,
       examId: body.examId,
+      studentFullName: body.studentFullName,
     });
     res.status(200).json({ success: true, data });
   } catch (err) {

@@ -306,7 +306,7 @@ export async function getAssignmentReport(params: { teacherId: string; assignmen
 
     return {
       studentId: sidStr,
-      fullName: u?.fullName ?? 'Học sinh',
+      fullName: latest?.studentFullName || u?.fullName || 'Học sinh',
       email: u?.email ?? '',
       avatar: u?.avatar ?? null,
       attemptCount: completed.length,
@@ -456,8 +456,25 @@ export async function startOrResumeAttempt(params: {
   role: UserRole;
   assignmentId?: string;
   examId?: string;
+  studentFullName?: string;
 }) {
   const studentOid = assertObjectId(params.studentId, 'Mã người dùng');
+  const cleanedFullName = params.studentFullName?.trim().replace(/\s+/g, ' ').slice(0, 100);
+
+  let resolvedStudentName = cleanedFullName || '';
+  const studentDoc = await User.findById(studentOid);
+  if (studentDoc) {
+    if (cleanedFullName && cleanedFullName.length >= 2) {
+      if (studentDoc.fullName !== cleanedFullName || !studentDoc.isCustomName) {
+        studentDoc.fullName = cleanedFullName;
+        studentDoc.isCustomName = true;
+        await studentDoc.save();
+      }
+      resolvedStudentName = cleanedFullName;
+    } else {
+      resolvedStudentName = studentDoc.fullName;
+    }
+  }
 
   let assignment: IAssignment | null = null;
   let snapshot: IExamSnapshot;
@@ -492,6 +509,10 @@ export async function startOrResumeAttempt(params: {
     });
 
     if (existingActive) {
+      if (cleanedFullName && existingActive.studentFullName !== cleanedFullName) {
+        existingActive.studentFullName = cleanedFullName;
+        await existingActive.save();
+      }
       const remainingSeconds = Math.max(
         0,
         Math.floor((existingActive.expiresAt.getTime() - Date.now()) / 1000)
@@ -566,6 +587,10 @@ export async function startOrResumeAttempt(params: {
       expiresAt: { $gt: new Date() },
     });
     if (existingPractice) {
+      if (cleanedFullName && existingPractice.studentFullName !== cleanedFullName) {
+        existingPractice.studentFullName = cleanedFullName;
+        await existingPractice.save();
+      }
       const remainingSeconds = Math.max(
         0,
         Math.floor((existingPractice.expiresAt.getTime() - Date.now()) / 1000)
@@ -601,6 +626,7 @@ export async function startOrResumeAttempt(params: {
 
   const attempt = await Attempt.create({
     studentId: studentOid,
+    studentFullName: resolvedStudentName,
     assignmentId: assignment ? assignment._id : null,
     classId: classOid,
     examId: examOid,
@@ -635,6 +661,7 @@ export async function startOrResumeAttempt(params: {
 function formatActiveAttemptDto(attempt: IAttempt, remainingSeconds: number) {
   return {
     id: attempt._id.toString(),
+    studentFullName: attempt.studentFullName || '',
     assignmentId: attempt.assignmentId?.toString() ?? null,
     examId: attempt.examId.toString(),
     attemptNumber: attempt.attemptNumber,
@@ -793,7 +820,7 @@ export async function getAttemptResult(params: {
       student: studentUser
         ? {
             id: studentUser._id.toString(),
-            fullName: studentUser.fullName,
+            fullName: attempt.studentFullName || studentUser.fullName,
             email: studentUser.email,
             avatar: studentUser.avatar ?? null,
           }

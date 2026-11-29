@@ -18,13 +18,18 @@ export interface UserDto {
   id: string;
   email: string;
   fullName: string;
+  isCustomName: boolean;
   avatar: string | null;
   role: UserRole;
   status: string;
   profile: {
+    phone?: string | null;
+    dateOfBirth?: string | null;
     grade?: number | null;
+    className?: string | null;
     school?: string | null;
     targetBand?: string | null;
+    bio?: string | null;
   };
   lastLoginAt: string;
   createdAt: string;
@@ -35,10 +40,19 @@ export function toUserDto(user: IUser): UserDto {
     id: user._id.toString(),
     email: user.email,
     fullName: user.fullName,
+    isCustomName: Boolean(user.isCustomName),
     avatar: user.avatar,
     role: user.role,
     status: user.status,
-    profile: user.profile ?? {},
+    profile: {
+      phone: user.profile?.phone ?? null,
+      dateOfBirth: user.profile?.dateOfBirth ?? null,
+      grade: user.profile?.grade ?? null,
+      className: user.profile?.className ?? null,
+      school: user.profile?.school ?? null,
+      targetBand: user.profile?.targetBand ?? null,
+      bio: user.profile?.bio ?? null,
+    },
     lastLoginAt: user.lastLoginAt.toISOString(),
     createdAt: user.createdAt.toISOString(),
   };
@@ -134,7 +148,9 @@ export async function loginWithGoogle(params: {
       throw new HttpError(403, 'Tài khoản này đã bị tạm khóa.', 'ACCOUNT_SUSPENDED');
     }
     user.googleId = payload.sub;
-    user.fullName = payload.name?.trim() || user.fullName;
+    if (!user.isCustomName && payload.name?.trim()) {
+      user.fullName = payload.name.trim();
+    }
     user.avatar = payload.picture ?? user.avatar;
     if (isWhitelistedTeacher && user.role !== 'TEACHER') {
       user.role = 'TEACHER';
@@ -225,5 +241,68 @@ export async function getUserById(userId: string): Promise<UserDto> {
   if (!user) {
     throw new HttpError(404, 'Không tìm thấy tài khoản.', 'USER_NOT_FOUND');
   }
+  return toUserDto(user);
+}
+
+export interface UpdateProfileInput {
+  fullName?: string;
+  profile?: {
+    phone?: string | null;
+    dateOfBirth?: string | null;
+    grade?: number | null;
+    className?: string | null;
+    school?: string | null;
+    targetBand?: string | null;
+    bio?: string | null;
+  };
+}
+
+function normalizeOptionalText(val: string | null | undefined, maxLen: number): string | null | undefined {
+  if (val === undefined) return undefined;
+  if (val === null) return null;
+  const trimmed = val.trim();
+  return trimmed ? trimmed.slice(0, maxLen) : null;
+}
+
+export async function updateUserProfile(
+  userId: string,
+  input: UpdateProfileInput
+): Promise<UserDto> {
+  const user = await User.findById(userId);
+  if (!user) {
+    throw new HttpError(404, 'Không tìm thấy tài khoản.', 'USER_NOT_FOUND');
+  }
+
+  if (input.fullName !== undefined) {
+    const cleaned = input.fullName.trim().replace(/\s+/g, ' ');
+    if (cleaned.length < 2) {
+      throw new HttpError(400, 'Họ và tên phải có ít nhất 2 ký tự.', 'INVALID_FULL_NAME');
+    }
+    user.fullName = cleaned.slice(0, 100);
+    user.isCustomName = true;
+  }
+
+  if (input.profile) {
+    const current = user.profile ?? {};
+    const nextPhone = normalizeOptionalText(input.profile.phone, 25);
+    const nextDob = normalizeOptionalText(input.profile.dateOfBirth, 20);
+    const nextClassName = normalizeOptionalText(input.profile.className, 40);
+    const nextSchool = normalizeOptionalText(input.profile.school, 150);
+    const nextTargetBand = normalizeOptionalText(input.profile.targetBand, 80);
+    const nextBio = normalizeOptionalText(input.profile.bio, 500);
+
+    user.profile = {
+      phone: nextPhone !== undefined ? nextPhone : (current.phone ?? null),
+      dateOfBirth: nextDob !== undefined ? nextDob : (current.dateOfBirth ?? null),
+      grade: input.profile.grade !== undefined ? input.profile.grade : (current.grade ?? null),
+      className: nextClassName !== undefined ? nextClassName : (current.className ?? null),
+      school: nextSchool !== undefined ? nextSchool : (current.school ?? null),
+      targetBand: nextTargetBand !== undefined ? nextTargetBand : (current.targetBand ?? null),
+      bio: nextBio !== undefined ? nextBio : (current.bio ?? null),
+    };
+    user.markModified('profile');
+  }
+
+  await user.save();
   return toUserDto(user);
 }

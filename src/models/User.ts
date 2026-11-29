@@ -3,18 +3,25 @@ import mongoose, { Schema, type Document } from 'mongoose';
 export type UserRole = 'STUDENT' | 'TEACHER';
 export type UserStatus = 'ACTIVE' | 'SUSPENDED';
 
+export interface IUserProfile {
+  phone?: string | null;
+  dateOfBirth?: string | null;
+  grade?: number | null;
+  className?: string | null;
+  school?: string | null;
+  targetBand?: string | null;
+  bio?: string | null;
+}
+
 export interface IUser extends Document {
   googleId: string;
   email: string;
   fullName: string;
+  isCustomName: boolean;
   avatar: string | null;
   role: UserRole;
   status: UserStatus;
-  profile: {
-    grade?: number | null;
-    school?: string | null;
-    targetBand?: string | null;
-  };
+  profile: IUserProfile;
   lastLoginAt: Date;
   createdAt: Date;
   updatedAt: Date;
@@ -41,6 +48,10 @@ const userSchema = new Schema<IUser>(
       required: true,
       trim: true,
     },
+    isCustomName: {
+      type: Boolean,
+      default: false,
+    },
     avatar: {
       type: String,
       default: null,
@@ -57,9 +68,13 @@ const userSchema = new Schema<IUser>(
       default: 'ACTIVE',
     },
     profile: {
+      phone: { type: String, default: null },
+      dateOfBirth: { type: String, default: null },
       grade: { type: Number, default: null },
+      className: { type: String, default: null },
       school: { type: String, default: null },
       targetBand: { type: String, default: null },
+      bio: { type: String, default: null },
     },
     lastLoginAt: {
       type: Date,
