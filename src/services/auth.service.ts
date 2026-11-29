@@ -1,0 +1,229 @@
+import crypto from 'node:crypto';
+import jwt, { type SignOptions } from 'jsonwebtoken';
+import { OAuth2Client } from 'google-auth-library';
+import { env } from '../config/env.js';
+import { User, type IUser, type UserRole } from '../models/User.js';
+import { RefreshToken } from '../models/RefreshToken.js';
+import { HttpError } from '../middlewares/error.middleware.js';
+
+const googleClient = new OAuth2Client(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET);
+
+export interface AccessTokenPayload {
+  sub: string;
+  email: string;
+  role: UserRole;
+}
+
+export interface UserDto {
+  id: string;
+  email: string;
+  fullName: string;
+  avatar: string | null;
+  role: UserRole;
+  status: string;
+  profile: {
+    grade?: number | null;
+    school?: string | null;
+    targetBand?: string | null;
+  };
+  lastLoginAt: string;
+  createdAt: string;
+}
+
+export function toUserDto(user: IUser): UserDto {
+  return {
+    id: user._id.toString(),
+    email: user.email,
+    fullName: user.fullName,
+    avatar: user.avatar,
+    role: user.role,
+    status: user.status,
+    profile: user.profile ?? {},
+    lastLoginAt: user.lastLoginAt.toISOString(),
+    createdAt: user.createdAt.toISOString(),
+  };
+}
+
+function hashToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+export function signAccessToken(user: IUser): string {
+  const payload: AccessTokenPayload = {
+    sub: user._id.toString(),
+    email: user.email,
+    role: user.role,
+  };
+  return jwt.sign(payload, env.JWT_ACCESS_SECRET, {
+    expiresIn: env.JWT_ACCESS_EXPIRES_IN as SignOptions['expiresIn'],
+  });
+}
+
+export function verifyAccessToken(token: string): AccessTokenPayload {
+  return jwt.verify(token, env.JWT_ACCESS_SECRET) as AccessTokenPayload;
+}
+
+async function issueRefreshToken(
+  userId: IUser['_id'],
+  meta: { userAgent?: string; ipAddress?: string }
+): Promise<{ rawRefreshToken: string; expiresAt: Date }> {
+  const rawRefreshToken = crypto.randomBytes(48).toString('base64url');
+  const tokenHash = hashToken(rawRefreshToken);
+  const expiresAt = new Date(Date.now() + env.JWT_REFRESH_EXPIRES_DAYS * 24 * 60 * 60 * 1000);
+
+  await RefreshToken.create({
+    userId,
+    tokenHash,
+    expiresAt,
+    userAgent: meta.userAgent ?? null,
+    ipAddress: meta.ipAddress ?? null,
+  });
+
+  return { rawRefreshToken, expiresAt };
+}
+
+export async function loginWithGoogle(params: {
+  credential: string;
+  userAgent?: string;
+  ipAddress?: string;
+}): Promise<{
+  user: UserDto;
+  accessToken: string;
+  rawRefreshToken: string;
+  refreshExpiresAt: Date;
+}> {
+  let ticket;
+  try {
+    ticket = await googleClient.verifyIdToken({
+      idToken: params.credential,
+      audience: env.GOOGLE_CLIENT_ID,
+    });
+  } catch {
+    throw new HttpError(401, 'Token Google không hợp lệ hoặc đã hết hạn.', 'INVALID_GOOGLE_TOKEN');
+  }
+
+  const payload = ticket.getPayload();
+  if (!payload || !payload.sub || !payload.email) {
+    throw new HttpError(401, 'Không thể đọc thông tin tài khoản Google.', 'GOOGLE_PAYLOAD_INVALID');
+  }
+
+  if (!payload.email_verified) {
+    throw new HttpError(403, 'Email Google chưa được xác minh.', 'EMAIL_NOT_VERIFIED');
+  }
+
+  const email = payload.email.toLowerCase();
+  const isWhitelistedTeacher = env.teacherEmailSet.has(email);
+
+  let user = await User.findOne({
+    $or: [{ googleId: payload.sub }, { email }],
+  });
+
+  if (!user) {
+    // Auto-detect role: TEACHER if email is in TEACHER_EMAILS, otherwise default to STUDENT
+    user = await User.create({
+      googleId: payload.sub,
+      email,
+      fullName: payload.name?.trim() || email.split('@')[0],
+      avatar: payload.picture ?? null,
+      role: isWhitelistedTeacher ? 'TEACHER' : 'STUDENT',
+      status: 'ACTIVE',
+      lastLoginAt: new Date(),
+    });
+  } else {
+    if (user.status === 'SUSPENDED') {
+      throw new HttpError(403, 'Tài khoản này đã bị tạm khóa.', 'ACCOUNT_SUSPENDED');
+    }
+    user.googleId = payload.sub;
+    user.fullName = payload.name?.trim() || user.fullName;
+    user.avatar = payload.picture ?? user.avatar;
+    if (isWhitelistedTeacher && user.role !== 'TEACHER') {
+      user.role = 'TEACHER';
+    }
+    user.lastLoginAt = new Date();
+    await user.save();
+  }
+
+  const accessToken = signAccessToken(user);
+  const { rawRefreshToken, expiresAt } = await issueRefreshToken(user._id, {
+    userAgent: params.userAgent,
+    ipAddress: params.ipAddress,
+  });
+
+  return {
+    user: toUserDto(user),
+    accessToken,
+    rawRefreshToken,
+    refreshExpiresAt: expiresAt,
+  };
+}
+
+export async function rotateRefreshToken(params: {
+  rawRefreshToken: string;
+  userAgent?: string;
+  ipAddress?: string;
+}): Promise<{
+  user: UserDto;
+  accessToken: string;
+  rawRefreshToken: string;
+  refreshExpiresAt: Date;
+}> {
+  const tokenHash = hashToken(params.rawRefreshToken);
+  const existing = await RefreshToken.findOne({ tokenHash });
+
+  if (!existing) {
+    throw new HttpError(401, 'Phiên đăng nhập không tồn tại.', 'REFRESH_NOT_FOUND');
+  }
+
+  if (existing.revokedAt) {
+    await RefreshToken.updateMany(
+      { userId: existing.userId, revokedAt: null },
+      { $set: { revokedAt: new Date() } }
+    );
+    throw new HttpError(401, 'Phiên đăng nhập đã bị thu hồi. Vui lòng đăng nhập lại.', 'REFRESH_REUSED');
+  }
+
+  if (existing.expiresAt.getTime() <= Date.now()) {
+    throw new HttpError(401, 'Phiên đăng nhập đã hết hạn.', 'REFRESH_EXPIRED');
+  }
+
+  const user = await User.findById(existing.userId);
+  if (!user || user.status === 'SUSPENDED') {
+    throw new HttpError(401, 'Tài khoản không khả dụng.', 'USER_UNAVAILABLE');
+  }
+
+  // Keep whitelisted teacher emails automatically synced even on refresh
+  if (env.teacherEmailSet.has(user.email.toLowerCase()) && user.role !== 'TEACHER') {
+    user.role = 'TEACHER';
+    await user.save();
+  }
+
+  existing.revokedAt = new Date();
+  await existing.save();
+
+  const accessToken = signAccessToken(user);
+  const { rawRefreshToken, expiresAt } = await issueRefreshToken(user._id, {
+    userAgent: params.userAgent,
+    ipAddress: params.ipAddress,
+  });
+
+  return {
+    user: toUserDto(user),
+    accessToken,
+    rawRefreshToken,
+    refreshExpiresAt: expiresAt,
+  };
+}
+
+export async function revokeRefreshToken(rawRefreshToken: string | undefined): Promise<void> {
+  if (!rawRefreshToken) return;
+  const tokenHash = hashToken(rawRefreshToken);
+  await RefreshToken.updateOne({ tokenHash, revokedAt: null }, { $set: { revokedAt: new Date() } });
+}
+
+export async function getUserById(userId: string): Promise<UserDto> {
+  const user = await User.findById(userId);
+  if (!user) {
+    throw new HttpError(404, 'Không tìm thấy tài khoản.', 'USER_NOT_FOUND');
+  }
+  return toUserDto(user);
+}
