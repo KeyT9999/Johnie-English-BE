@@ -9,6 +9,7 @@ import examRoutes from './routes/exam.routes.js';
 import { assignmentRouter, attemptRouter } from './routes/assignment.routes.js';
 import dashboardRoutes from './routes/dashboard.routes.js';
 import teacherRoutes from './routes/teacher.routes.js';
+import vocabRoutes from './routes/vocab.routes.js';
 import healthRoutes from './routes/health.routes.js';
 import { errorHandler, notFoundHandler } from './middlewares/error.middleware.js';
 
@@ -43,6 +44,7 @@ export function createApp() {
   app.use('/api/attempts', attemptRouter);
   app.use('/api/dashboard', dashboardRoutes);
   app.use('/api/teachers', teacherRoutes);
+  app.use('/api/vocab', vocabRoutes);
 
   app.use(notFoundHandler);
   app.use(errorHandler);
