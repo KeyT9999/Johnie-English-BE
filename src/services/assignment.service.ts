@@ -1,7 +1,22 @@
+import crypto from 'node:crypto';
 import mongoose, { Types } from 'mongoose';
 import { getGradeMeta } from '../config/grades.js';
-import { Assignment, type IAssignment, type IExamSnapshot } from '../models/Assignment.js';
-import { Attempt, type IAttempt, type IStudentAnswer } from '../models/Attempt.js';
+import {
+  Assignment,
+  normalizeAntiCheatConfig,
+  PRACTICE_ANTI_CHEAT_CONFIG,
+  type IAntiCheatConfig,
+  type IAssignment,
+  type IExamSnapshot,
+} from '../models/Assignment.js';
+import {
+  Attempt,
+  type IAttempt,
+  type IProctoringLog,
+  type IStudentAnswer,
+  type ProctoringViolationType,
+  type TrustLevel,
+} from '../models/Attempt.js';
 import { Classroom } from '../models/Class.js';
 import { ClassMember } from '../models/ClassMember.js';
 import { Exam } from '../models/Exam.js';
@@ -16,6 +31,183 @@ import {
   gradeQuestionsOnServer,
   sanitizeQuestionsForStudent,
 } from './grading.service.js';
+
+const MAX_PROCTORING_LOGS = 100;
+const MULTI_SESSION_DEDUP_MS = 10_000;
+
+const COUNTED_VIOLATION_TYPES = new Set<ProctoringViolationType>([
+  'FULLSCREEN_EXIT',
+  'TAB_SWITCH',
+  'WINDOW_BLUR',
+  'SPLIT_SCREEN',
+  'COPY_ATTEMPT',
+  'PASTE_ATTEMPT',
+  'DEVTOOLS_SHORTCUT',
+  'MULTI_SESSION',
+]);
+
+const DEFAULT_VIOLATION_MESSAGES: Record<ProctoringViolationType, string> = {
+  FULLSCREEN_EXIT: 'Thoát khỏi chế độ toàn màn hình trong lúc làm bài',
+  TAB_SWITCH: 'Chuyển sang tab hoặc cửa sổ khác trong lúc làm bài',
+  WINDOW_BLUR: 'Rời khỏi cửa sổ trình duyệt làm bài',
+  SPLIT_SCREEN: 'Thu nhỏ hoặc chia đôi màn hình làm bài',
+  COPY_ATTEMPT: 'Cố sao chép nội dung đề thi',
+  PASTE_ATTEMPT: 'Cố dán nội dung từ bên ngoài vào bài làm',
+  DEVTOOLS_SHORTCUT: 'Nhấn phím tắt công cụ nhà phát triển hoặc chụp màn hình',
+  MULTI_SESSION: 'Phát hiện mở bài thi trên tab hoặc thiết bị khác',
+  SPEED_ANOMALY: 'Hoàn thành bài thi nhanh bất thường so với số câu hỏi',
+};
+
+export interface ProctoringLogDto {
+  type: ProctoringViolationType;
+  message: string;
+  durationSeconds?: number;
+  questionId?: number;
+  timestamp: string;
+}
+
+export interface ProctoringSummaryDto {
+  violationCount: number;
+  totalAwaySeconds: number;
+  trustLevel: TrustLevel;
+  autoSubmittedByViolation: boolean;
+  logs: ProctoringLogDto[];
+}
+
+function generateSessionToken(): string {
+  return crypto.randomBytes(16).toString('hex');
+}
+
+export function computeTrustLevel(params: {
+  violationCount: number;
+  autoSubmittedByViolation: boolean;
+  proctoringLogs: IProctoringLog[];
+}): TrustLevel {
+  const hasHighRiskLog = params.proctoringLogs.some(
+    (log) => log.type === 'MULTI_SESSION' || log.type === 'SPEED_ANOMALY'
+  );
+  if (
+    params.violationCount >= 3 ||
+    params.autoSubmittedByViolation ||
+    hasHighRiskLog
+  ) {
+    return 'LOW';
+  }
+  if (params.violationCount >= 1) {
+    return 'MEDIUM';
+  }
+  return 'HIGH';
+}
+
+function appendProctoringLog(attempt: IAttempt, entry: IProctoringLog): void {
+  if (!Array.isArray(attempt.proctoringLogs)) {
+    attempt.proctoringLogs = [];
+  }
+  if (attempt.proctoringLogs.length < MAX_PROCTORING_LOGS) {
+    attempt.proctoringLogs.push(entry);
+  } else if (entry.type === 'MULTI_SESSION' || entry.type === 'SPEED_ANOMALY') {
+    // Preserve high-risk anomaly within the 100-entry safety cap
+    attempt.proctoringLogs[MAX_PROCTORING_LOGS - 1] = entry;
+  }
+}
+
+function formatProctoringSummary(attempt: IAttempt): ProctoringSummaryDto {
+  const rawLogs = Array.isArray(attempt.proctoringLogs) ? attempt.proctoringLogs : [];
+  const violationCount = typeof attempt.violationCount === 'number' ? attempt.violationCount : 0;
+  const totalAwaySeconds =
+    typeof attempt.totalAwaySeconds === 'number' ? attempt.totalAwaySeconds : 0;
+  const autoSubmittedByViolation = Boolean(attempt.autoSubmittedByViolation);
+  const trustLevel: TrustLevel =
+    attempt.trustLevel === 'HIGH' ||
+    attempt.trustLevel === 'MEDIUM' ||
+    attempt.trustLevel === 'LOW'
+      ? attempt.trustLevel
+      : computeTrustLevel({
+          violationCount,
+          autoSubmittedByViolation,
+          proctoringLogs: rawLogs,
+        });
+
+  return {
+    violationCount,
+    totalAwaySeconds,
+    trustLevel,
+    autoSubmittedByViolation,
+    logs: rawLogs.map((log) => ({
+      type: log.type,
+      message: log.message,
+      ...(typeof log.durationSeconds === 'number' ? { durationSeconds: log.durationSeconds } : {}),
+      ...(typeof log.questionId === 'number' ? { questionId: log.questionId } : {}),
+      timestamp:
+        log.timestamp instanceof Date
+          ? log.timestamp.toISOString()
+          : new Date(log.timestamp).toISOString(),
+    })),
+  };
+}
+
+function rotateSessionOnResume(attempt: IAttempt, antiCheatConfig: IAntiCheatConfig): void {
+  if (antiCheatConfig.mode === 'RELAXED') {
+    // Silent rotation for RELAXED assignments and Practice attempts (no false-positive MULTI_SESSION)
+    attempt.sessionToken = generateSessionToken();
+    return;
+  }
+  if (attempt.sessionToken) {
+    attempt.sessionToken = generateSessionToken();
+    appendProctoringLog(attempt, {
+      type: 'MULTI_SESSION',
+      message: 'Phát hiện mở lại bài thi từ tab/thiết bị khác',
+      timestamp: new Date(),
+    });
+    attempt.violationCount = (attempt.violationCount ?? 0) + 1;
+    attempt.trustLevel = computeTrustLevel({
+      violationCount: attempt.violationCount,
+      autoSubmittedByViolation: Boolean(attempt.autoSubmittedByViolation),
+      proctoringLogs: attempt.proctoringLogs,
+    });
+  } else {
+    // Legacy IN_PROGRESS attempt without a sessionToken: issue one cleanly without penalty
+    attempt.sessionToken = generateSessionToken();
+  }
+}
+
+async function assertSessionTokenOrLogConflict(
+  attempt: IAttempt,
+  providedSessionToken?: string
+): Promise<void> {
+  if (
+    attempt.sessionToken &&
+    providedSessionToken !== undefined &&
+    providedSessionToken !== attempt.sessionToken
+  ) {
+    const now = new Date();
+    const logs = Array.isArray(attempt.proctoringLogs) ? attempt.proctoringLogs : [];
+    const recentMultiSession = logs.some(
+      (log) =>
+        log.type === 'MULTI_SESSION' &&
+        now.getTime() - new Date(log.timestamp).getTime() < MULTI_SESSION_DEDUP_MS
+    );
+    if (!recentMultiSession) {
+      appendProctoringLog(attempt, {
+        type: 'MULTI_SESSION',
+        message: 'Phát hiện xung đột phiên thi từ tab/thiết bị khác',
+        timestamp: now,
+      });
+      attempt.violationCount = (attempt.violationCount ?? 0) + 1;
+      attempt.trustLevel = computeTrustLevel({
+        violationCount: attempt.violationCount,
+        autoSubmittedByViolation: Boolean(attempt.autoSubmittedByViolation),
+        proctoringLogs: attempt.proctoringLogs,
+      });
+      await attempt.save();
+    }
+    throw new HttpError(
+      409,
+      'Phiên thi này đang mở ở tab hoặc thiết bị khác. Vui lòng chỉ làm bài trên 1 màn hình duy nhất.',
+      'EXAM_SESSION_CONFLICT'
+    );
+  }
+}
 
 function assertObjectId(id: string, label = 'ID'): Types.ObjectId {
   if (!mongoose.Types.ObjectId.isValid(id)) {
@@ -34,6 +226,7 @@ export async function createAssignment(params: {
   dueAt?: string | null;
   maxAttempts?: number;
   showAnswersAfterSubmit?: boolean;
+  antiCheatConfig?: Partial<IAntiCheatConfig>;
 }) {
   const teacherOid = assertObjectId(params.teacherId, 'Mã giáo viên');
   const classOid = assertObjectId(params.classId, 'Mã lớp học');
@@ -72,6 +265,8 @@ export async function createAssignment(params: {
     questions: exam.questions,
   };
 
+  const normalizedAntiCheat = normalizeAntiCheatConfig(params.antiCheatConfig);
+
   const assignment = await Assignment.create({
     teacherId: teacherOid,
     classId: cls._id,
@@ -83,6 +278,7 @@ export async function createAssignment(params: {
     maxAttempts: params.maxAttempts ?? 1,
     showAnswersAfterSubmit: params.showAnswersAfterSubmit ?? true,
     status: 'ACTIVE',
+    antiCheatConfig: normalizedAntiCheat,
     examSnapshot: snapshot,
   });
 
@@ -115,6 +311,7 @@ export async function createAssignment(params: {
     maxAttempts: assignment.maxAttempts,
     showAnswersAfterSubmit: assignment.showAnswersAfterSubmit,
     status: assignment.status,
+    antiCheatConfig: normalizeAntiCheatConfig(assignment.antiCheatConfig),
     questionCount: snapshot.questions.length,
     totalStudents: members.length,
     submittedCount: 0,
@@ -178,6 +375,7 @@ export async function listAssignmentsForUser(params: { userId: string; role: Use
         maxAttempts: a.maxAttempts,
         showAnswersAfterSubmit: a.showAnswersAfterSubmit,
         status: a.status,
+        antiCheatConfig: normalizeAntiCheatConfig(a.antiCheatConfig),
         questionCount: a.examSnapshot.questions.length,
         totalStudents: countMap.get(a.classId.toString()) ?? 0,
         submittedCount: uniqueSubmittedStudents.size,
@@ -231,6 +429,7 @@ export async function listAssignmentsForUser(params: { userId: string; role: Use
       maxAttempts: a.maxAttempts,
       showAnswersAfterSubmit: a.showAnswersAfterSubmit,
       status: a.status,
+      antiCheatConfig: normalizeAntiCheatConfig(a.antiCheatConfig),
       questionCount: a.examSnapshot.questions.length,
       myAttemptCount: completed.length,
       inProgressAttemptId: inProgress?._id.toString() ?? null,
@@ -260,6 +459,98 @@ export async function updateAssignmentStatus(params: {
   assignment.status = params.status;
   await assignment.save();
   return { id: assignment._id.toString(), status: assignment.status };
+}
+
+export async function updateAssignment(params: {
+  teacherId: string;
+  assignmentId: string;
+  title?: string;
+  instructions?: string;
+  durationMinutes?: number;
+  dueAt?: string | null;
+  maxAttempts?: number;
+  showAnswersAfterSubmit?: boolean;
+  status?: 'ACTIVE' | 'CLOSED';
+  antiCheatConfig?: Partial<IAntiCheatConfig>;
+}) {
+  const assignment = await Assignment.findById(assertObjectId(params.assignmentId, 'Mã bài giao'));
+  if (!assignment) throw new HttpError(404, 'Không tìm thấy bài tập đã giao.', 'ASSIGNMENT_NOT_FOUND');
+  if (assignment.teacherId.toString() !== params.teacherId) {
+    throw new HttpError(403, 'Bạn không có quyền sửa bài giao này.', 'FORBIDDEN_RESOURCE');
+  }
+
+  if (params.title !== undefined) {
+    assignment.title = params.title.trim().slice(0, 180);
+  }
+  if (params.instructions !== undefined) {
+    assignment.instructions = params.instructions.trim().slice(0, 500);
+  }
+  if (params.durationMinutes !== undefined) {
+    assignment.durationMinutes = params.durationMinutes;
+  }
+  if (params.dueAt !== undefined) {
+    assignment.dueAt = params.dueAt ? new Date(params.dueAt) : null;
+  }
+  if (params.maxAttempts !== undefined) {
+    assignment.maxAttempts = params.maxAttempts;
+  }
+  if (params.showAnswersAfterSubmit !== undefined) {
+    assignment.showAnswersAfterSubmit = params.showAnswersAfterSubmit;
+  }
+  if (params.status !== undefined) {
+    assignment.status = params.status;
+  }
+  if (params.antiCheatConfig !== undefined) {
+    const current = normalizeAntiCheatConfig(assignment.antiCheatConfig);
+    const nextRaw =
+      params.antiCheatConfig.mode && params.antiCheatConfig.mode !== current.mode
+        ? params.antiCheatConfig
+        : { ...current, ...params.antiCheatConfig };
+    assignment.antiCheatConfig = normalizeAntiCheatConfig(nextRaw);
+  }
+
+  await assignment.save();
+
+  const [cls, totalStudents, attempts] = await Promise.all([
+    Classroom.findById(assignment.classId),
+    ClassMember.countDocuments({ classId: assignment.classId }),
+    Attempt.find({
+      assignmentId: assignment._id,
+      status: { $in: ['SUBMITTED', 'GRADED'] },
+    }),
+  ]);
+
+  const uniqueSubmittedStudents = new Set(attempts.map((att) => att.studentId.toString()));
+  const pendingManual = attempts.filter((att) => att.needsManualGrading).length;
+  const avg =
+    attempts.length > 0
+      ? Math.round(
+          (attempts.reduce((sum, att) => sum + att.score10, 0) / attempts.length) * 100
+        ) / 100
+      : null;
+
+  return {
+    id: assignment._id.toString(),
+    classId: assignment.classId.toString(),
+    className: cls?.name ?? 'Lớp đã xóa',
+    gradeLabel: assignment.examSnapshot.gradeLabel,
+    unitTitle: assignment.examSnapshot.unitTitle,
+    examId: assignment.examId.toString(),
+    title: assignment.title,
+    instructions: assignment.instructions,
+    durationMinutes: assignment.durationMinutes,
+    dueAt: assignment.dueAt?.toISOString() ?? null,
+    maxAttempts: assignment.maxAttempts,
+    showAnswersAfterSubmit: assignment.showAnswersAfterSubmit,
+    status: assignment.status,
+    antiCheatConfig: normalizeAntiCheatConfig(assignment.antiCheatConfig),
+    questionCount: assignment.examSnapshot.questions.length,
+    totalStudents,
+    submittedCount: uniqueSubmittedStudents.size,
+    pendingManualCount: pendingManual,
+    averageScore10: avg,
+    createdAt: assignment.createdAt.toISOString(),
+  };
 }
 
 export async function deleteAssignment(params: { teacherId: string; assignmentId: string }) {
@@ -319,6 +610,7 @@ export async function getAssignmentReport(params: { teacherId: string; assignmen
       needsManualGrading: latest?.needsManualGrading ?? false,
       submittedAt: latest?.submittedAt?.toISOString() ?? null,
       teacherFeedback: latest?.teacherFeedback ?? '',
+      proctoring: latest ? formatProctoringSummary(latest) : null,
     };
   });
 
@@ -329,6 +621,12 @@ export async function getAssignmentReport(params: { teacherId: string; assignmen
           (gradedRows.reduce((sum, r) => sum + (r.score10 ?? 0), 0) / gradedRows.length) * 100
         ) / 100
       : null;
+
+  const flaggedCount = rows.filter(
+    (r) =>
+      r.proctoring !== null &&
+      (r.proctoring.trustLevel !== 'HIGH' || r.proctoring.violationCount > 0)
+  ).length;
 
   return {
     assignment: {
@@ -341,11 +639,13 @@ export async function getAssignmentReport(params: { teacherId: string; assignmen
       dueAt: assignment.dueAt?.toISOString() ?? null,
       questionCount: assignment.examSnapshot.questions.length,
       status: assignment.status,
+      antiCheatConfig: normalizeAntiCheatConfig(assignment.antiCheatConfig),
     },
     summary: {
       totalStudents: rows.length,
       submittedCount: gradedRows.length,
       pendingManualCount: rows.filter((r) => r.needsManualGrading).length,
+      flaggedCount,
       averageScore10,
     },
     rows,
@@ -371,6 +671,10 @@ export async function exportAssignmentReportCsv(params: {
     'Số câu đúng',
     'Tổng số câu',
     'Thời gian làm (giây)',
+    'Độ tin cậy',
+    'Số lần vi phạm',
+    'Thời gian rời trang (giây)',
+    'Tự động thu bài',
     'Ngày nộp',
     'Nhận xét giáo viên',
   ];
@@ -385,6 +689,14 @@ export async function exportAssignmentReportCsv(params: {
           : row.status === 'IN_PROGRESS'
             ? 'Đang làm'
             : 'Chưa làm';
+    const trustLabel =
+      row.proctoring === null
+        ? ''
+        : row.proctoring.trustLevel === 'HIGH'
+          ? 'Tin cậy cao'
+          : row.proctoring.trustLevel === 'MEDIUM'
+            ? 'Cần chú ý'
+            : 'Cảnh báo';
     lines.push(
       [
         idx + 1,
@@ -395,6 +707,10 @@ export async function exportAssignmentReportCsv(params: {
         row.score10 !== null ? row.correctCount : '',
         row.totalQuestions,
         row.score10 !== null ? row.timeSpentSeconds : '',
+        trustLabel,
+        row.proctoring !== null ? row.proctoring.violationCount : '',
+        row.proctoring !== null ? row.proctoring.totalAwaySeconds : '',
+        row.proctoring !== null ? (row.proctoring.autoSubmittedByViolation ? 'Có' : 'Không') : '',
         row.submittedAt ? new Date(row.submittedAt).toLocaleString('vi-VN') : '',
         row.teacherFeedback,
       ]
@@ -417,6 +733,7 @@ async function resolveExamSourceForAttempt(attempt: IAttempt): Promise<{
   snapshot: IExamSnapshot;
   showAnswersAfterSubmit: boolean;
   teacherId: string;
+  antiCheatConfig: IAntiCheatConfig;
 }> {
   if (attempt.assignmentId) {
     const assignment = await Assignment.findById(attempt.assignmentId);
@@ -425,6 +742,7 @@ async function resolveExamSourceForAttempt(attempt: IAttempt): Promise<{
       snapshot: assignment.examSnapshot,
       showAnswersAfterSubmit: assignment.showAnswersAfterSubmit,
       teacherId: assignment.teacherId.toString(),
+      antiCheatConfig: normalizeAntiCheatConfig(assignment.antiCheatConfig),
     };
   }
 
@@ -448,6 +766,7 @@ async function resolveExamSourceForAttempt(attempt: IAttempt): Promise<{
     },
     showAnswersAfterSubmit: true,
     teacherId: exam.teacherId.toString(),
+    antiCheatConfig: { ...PRACTICE_ANTI_CHEAT_CONFIG },
   };
 }
 
@@ -511,14 +830,17 @@ export async function startOrResumeAttempt(params: {
     if (existingActive) {
       if (cleanedFullName && existingActive.studentFullName !== cleanedFullName) {
         existingActive.studentFullName = cleanedFullName;
-        await existingActive.save();
       }
+      const antiCheatConfig = normalizeAntiCheatConfig(assignment.antiCheatConfig);
+      rotateSessionOnResume(existingActive, antiCheatConfig);
+      await existingActive.save();
       const remainingSeconds = Math.max(
         0,
         Math.floor((existingActive.expiresAt.getTime() - Date.now()) / 1000)
       );
       return {
         attempt: formatActiveAttemptDto(existingActive, remainingSeconds),
+        antiCheatConfig,
         exam: {
           id: assignment.examId.toString(),
           code: assignment.examSnapshot.code,
@@ -615,14 +937,17 @@ export async function startOrResumeAttempt(params: {
     if (existingPractice) {
       if (cleanedFullName && existingPractice.studentFullName !== cleanedFullName) {
         existingPractice.studentFullName = cleanedFullName;
-        await existingPractice.save();
       }
+      const practiceAntiCheat = { ...PRACTICE_ANTI_CHEAT_CONFIG };
+      rotateSessionOnResume(existingPractice, practiceAntiCheat);
+      await existingPractice.save();
       const remainingSeconds = Math.max(
         0,
         Math.floor((existingPractice.expiresAt.getTime() - Date.now()) / 1000)
       );
       return {
         attempt: formatActiveAttemptDto(existingPractice, remainingSeconds),
+        antiCheatConfig: practiceAntiCheat,
         exam: {
           id: exam._id.toString(),
           code: snapshot.code,
@@ -649,6 +974,7 @@ export async function startOrResumeAttempt(params: {
 
   const now = new Date();
   const expiresAt = new Date(now.getTime() + durationMinutes * 60 * 1000);
+  const sessionToken = generateSessionToken();
 
   const attempt = await Attempt.create({
     studentId: studentOid,
@@ -665,10 +991,21 @@ export async function startOrResumeAttempt(params: {
     totalQuestions: snapshot.questions.length,
     answers: [],
     flaggedQuestionIds: [],
+    sessionToken,
+    proctoringLogs: [],
+    violationCount: 0,
+    totalAwaySeconds: 0,
+    autoSubmittedByViolation: false,
+    trustLevel: 'HIGH',
   });
+
+  const resolvedAntiCheatConfig = assignment
+    ? normalizeAntiCheatConfig(assignment.antiCheatConfig)
+    : { ...PRACTICE_ANTI_CHEAT_CONFIG };
 
   return {
     attempt: formatActiveAttemptDto(attempt, durationMinutes * 60),
+    antiCheatConfig: resolvedAntiCheatConfig,
     exam: {
       id: examOid.toString(),
       code: snapshot.code,
@@ -697,6 +1034,8 @@ function formatActiveAttemptDto(attempt: IAttempt, remainingSeconds: number) {
     remainingSeconds,
     answers: attempt.answers,
     flaggedQuestionIds: attempt.flaggedQuestionIds,
+    sessionToken: attempt.sessionToken || '',
+    proctoring: formatProctoringSummary(attempt),
   };
 }
 
@@ -705,6 +1044,7 @@ export async function autosaveAttempt(params: {
   attemptId: string;
   answers: IStudentAnswer[];
   flaggedQuestionIds?: number[];
+  sessionToken?: string;
 }) {
   const attempt = await Attempt.findById(assertObjectId(params.attemptId, 'Mã lượt làm bài'));
   if (!attempt) throw new HttpError(404, 'Không tìm thấy phiên làm bài.', 'ATTEMPT_NOT_FOUND');
@@ -714,6 +1054,8 @@ export async function autosaveAttempt(params: {
   if (attempt.status !== 'IN_PROGRESS') {
     throw new HttpError(400, 'Bài làm này đã được nộp.', 'ATTEMPT_ALREADY_SUBMITTED');
   }
+
+  await assertSessionTokenOrLogConflict(attempt, params.sessionToken);
 
   attempt.answers = params.answers;
   if (params.flaggedQuestionIds) {
@@ -732,30 +1074,13 @@ export async function autosaveAttempt(params: {
   };
 }
 
-export async function submitAttempt(params: {
+async function finalizeAttemptOnServer(params: {
+  attempt: IAttempt;
   studentId: string;
-  attemptId: string;
-  answers?: IStudentAnswer[];
-  flaggedQuestionIds?: number[];
+  autoSubmittedByViolation?: boolean;
+  checkSpeedAnomaly?: boolean;
 }) {
-  const attempt = await Attempt.findById(assertObjectId(params.attemptId, 'Mã lượt làm bài'));
-  if (!attempt) throw new HttpError(404, 'Không tìm thấy phiên làm bài.', 'ATTEMPT_NOT_FOUND');
-  if (attempt.studentId.toString() !== params.studentId) {
-    throw new HttpError(403, 'Bạn không có quyền nộp bài của người khác.', 'FORBIDDEN_RESOURCE');
-  }
-
-  // Idempotent: if already submitted, return existing result cleanly
-  if (attempt.status !== 'IN_PROGRESS') {
-    return getAttemptResult({
-      userId: params.studentId,
-      role: 'STUDENT',
-      attemptId: attempt._id.toString(),
-    });
-  }
-
-  if (params.answers) attempt.answers = params.answers;
-  if (params.flaggedQuestionIds) attempt.flaggedQuestionIds = params.flaggedQuestionIds;
-
+  const { attempt, studentId } = params;
   const { snapshot, showAnswersAfterSubmit } = await resolveExamSourceForAttempt(attempt);
   const graded = gradeQuestionsOnServer(snapshot.questions, attempt.answers);
 
@@ -776,6 +1101,38 @@ export async function submitAttempt(params: {
   attempt.needsManualGrading = graded.needsManualGrading;
   attempt.status = graded.needsManualGrading ? 'SUBMITTED' : 'GRADED';
   attempt.gradedAt = graded.needsManualGrading ? null : now;
+
+  if (params.autoSubmittedByViolation) {
+    attempt.autoSubmittedByViolation = true;
+  }
+
+  if (params.checkSpeedAnomaly) {
+    const totalQuestions = snapshot.questions.length;
+    const answeredCount = totalQuestions - graded.unansweredCount;
+    if (
+      totalQuestions >= 8 &&
+      answeredCount >= Math.ceil(totalQuestions * 0.7) &&
+      attempt.timeSpentSeconds < totalQuestions * 1.5
+    ) {
+      const hasSpeedAnomaly = (attempt.proctoringLogs ?? []).some(
+        (log) => log.type === 'SPEED_ANOMALY'
+      );
+      if (!hasSpeedAnomaly) {
+        appendProctoringLog(attempt, {
+          type: 'SPEED_ANOMALY',
+          message: 'Hoàn thành bài thi nhanh bất thường so với số câu hỏi',
+          timestamp: now,
+        });
+      }
+    }
+  }
+
+  attempt.trustLevel = computeTrustLevel({
+    violationCount: attempt.violationCount ?? 0,
+    autoSubmittedByViolation: Boolean(attempt.autoSubmittedByViolation),
+    proctoringLogs: attempt.proctoringLogs ?? [],
+  });
+
   await attempt.save();
 
   // Auto-populate student's MongoDB Mistake Notebook for wrong/unanswered objective questions (when answers are allowed)
@@ -810,9 +1167,137 @@ export async function submitAttempt(params: {
   }
 
   return getAttemptResult({
-    userId: params.studentId,
+    userId: studentId,
     role: 'STUDENT',
     attemptId: attempt._id.toString(),
+  });
+}
+
+export async function reportAttemptViolation(params: {
+  studentId: string;
+  attemptId: string;
+  type: ProctoringViolationType;
+  message?: string;
+  durationSeconds?: number;
+  questionId?: number;
+  sessionToken?: string;
+  answers?: IStudentAnswer[];
+  flaggedQuestionIds?: number[];
+}) {
+  const attempt = await Attempt.findById(assertObjectId(params.attemptId, 'Mã lượt làm bài'));
+  if (!attempt) throw new HttpError(404, 'Không tìm thấy phiên làm bài.', 'ATTEMPT_NOT_FOUND');
+  if (attempt.studentId.toString() !== params.studentId) {
+    throw new HttpError(403, 'Bạn không có quyền cập nhật phiên làm bài của người khác.', 'FORBIDDEN_RESOURCE');
+  }
+  if (attempt.status !== 'IN_PROGRESS') {
+    throw new HttpError(400, 'Bài làm này đã được nộp.', 'ATTEMPT_ALREADY_SUBMITTED');
+  }
+
+  await assertSessionTokenOrLogConflict(attempt, params.sessionToken);
+
+  let antiCheatConfig: IAntiCheatConfig = { ...PRACTICE_ANTI_CHEAT_CONFIG };
+  if (attempt.assignmentId) {
+    const assignment = await Assignment.findById(attempt.assignmentId).select('antiCheatConfig');
+    antiCheatConfig = normalizeAntiCheatConfig(assignment?.antiCheatConfig);
+  }
+
+  if (params.answers) attempt.answers = params.answers;
+  if (params.flaggedQuestionIds) attempt.flaggedQuestionIds = params.flaggedQuestionIds;
+
+  const safeDuration =
+    typeof params.durationSeconds === 'number' &&
+    Number.isFinite(params.durationSeconds) &&
+    params.durationSeconds > 0
+      ? Math.min(86400, Math.round(params.durationSeconds))
+      : 0;
+
+  const cleanMessage =
+    params.message?.trim().slice(0, 300) || DEFAULT_VIOLATION_MESSAGES[params.type];
+
+  appendProctoringLog(attempt, {
+    type: params.type,
+    message: cleanMessage,
+    ...(safeDuration > 0 ? { durationSeconds: safeDuration } : {}),
+    ...(typeof params.questionId === 'number' ? { questionId: params.questionId } : {}),
+    timestamp: new Date(),
+  });
+
+  if (COUNTED_VIOLATION_TYPES.has(params.type)) {
+    attempt.violationCount = (attempt.violationCount ?? 0) + 1;
+  }
+  attempt.totalAwaySeconds = (attempt.totalAwaySeconds ?? 0) + safeDuration;
+
+  const shouldAutoSubmit =
+    antiCheatConfig.mode === 'STRICT' &&
+    attempt.violationCount >= antiCheatConfig.maxViolations;
+
+  if (shouldAutoSubmit) {
+    attempt.autoSubmittedByViolation = true;
+    attempt.trustLevel = 'LOW';
+    const result = await finalizeAttemptOnServer({
+      attempt,
+      studentId: params.studentId,
+      autoSubmittedByViolation: true,
+      checkSpeedAnomaly: false,
+    });
+    return {
+      violationCount: attempt.violationCount,
+      maxViolations: antiCheatConfig.maxViolations,
+      totalAwaySeconds: attempt.totalAwaySeconds,
+      trustLevel: 'LOW' as TrustLevel,
+      autoSubmitted: true,
+      result,
+    };
+  }
+
+  attempt.trustLevel = computeTrustLevel({
+    violationCount: attempt.violationCount,
+    autoSubmittedByViolation: Boolean(attempt.autoSubmittedByViolation),
+    proctoringLogs: attempt.proctoringLogs,
+  });
+  await attempt.save();
+
+  return {
+    violationCount: attempt.violationCount,
+    maxViolations: antiCheatConfig.maxViolations,
+    totalAwaySeconds: attempt.totalAwaySeconds,
+    trustLevel: attempt.trustLevel,
+    autoSubmitted: false,
+  };
+}
+
+export async function submitAttempt(params: {
+  studentId: string;
+  attemptId: string;
+  answers?: IStudentAnswer[];
+  flaggedQuestionIds?: number[];
+  sessionToken?: string;
+}) {
+  const attempt = await Attempt.findById(assertObjectId(params.attemptId, 'Mã lượt làm bài'));
+  if (!attempt) throw new HttpError(404, 'Không tìm thấy phiên làm bài.', 'ATTEMPT_NOT_FOUND');
+  if (attempt.studentId.toString() !== params.studentId) {
+    throw new HttpError(403, 'Bạn không có quyền nộp bài của người khác.', 'FORBIDDEN_RESOURCE');
+  }
+
+  // Idempotent: if already submitted, return existing result cleanly
+  if (attempt.status !== 'IN_PROGRESS') {
+    return getAttemptResult({
+      userId: params.studentId,
+      role: 'STUDENT',
+      attemptId: attempt._id.toString(),
+    });
+  }
+
+  await assertSessionTokenOrLogConflict(attempt, params.sessionToken);
+
+  if (params.answers) attempt.answers = params.answers;
+  if (params.flaggedQuestionIds) attempt.flaggedQuestionIds = params.flaggedQuestionIds;
+
+  return finalizeAttemptOnServer({
+    attempt,
+    studentId: params.studentId,
+    autoSubmittedByViolation: false,
+    checkSpeedAnomaly: true,
   });
 }
 
@@ -824,7 +1309,8 @@ export async function getAttemptResult(params: {
   const attempt = await Attempt.findById(assertObjectId(params.attemptId, 'Mã bài làm'));
   if (!attempt) throw new HttpError(404, 'Không tìm thấy bài làm.', 'ATTEMPT_NOT_FOUND');
 
-  const { snapshot, showAnswersAfterSubmit, teacherId } = await resolveExamSourceForAttempt(attempt);
+  const { snapshot, showAnswersAfterSubmit, teacherId, antiCheatConfig } =
+    await resolveExamSourceForAttempt(attempt);
 
   const isOwnerStudent = attempt.studentId.toString() === params.userId;
   const isOwnerTeacher = params.role === 'TEACHER' && teacherId === params.userId;
@@ -868,8 +1354,10 @@ export async function getAttemptResult(params: {
       needsManualGrading: attempt.needsManualGrading,
       teacherFeedback: attempt.teacherFeedback,
       gradedAt: attempt.gradedAt?.toISOString() ?? null,
+      proctoring: formatProctoringSummary(attempt),
     },
     showAnswers: revealAnswers,
+    antiCheatConfig,
     exam: {
       id: attempt.examId.toString(),
       code: snapshot.code,

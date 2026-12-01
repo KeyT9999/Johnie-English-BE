@@ -2,6 +2,39 @@ import mongoose, { Schema, type Document, type Types } from 'mongoose';
 
 export type AttemptStatus = 'IN_PROGRESS' | 'SUBMITTED' | 'GRADED';
 
+export type ProctoringViolationType =
+  | 'FULLSCREEN_EXIT'
+  | 'TAB_SWITCH'
+  | 'WINDOW_BLUR'
+  | 'SPLIT_SCREEN'
+  | 'COPY_ATTEMPT'
+  | 'PASTE_ATTEMPT'
+  | 'DEVTOOLS_SHORTCUT'
+  | 'MULTI_SESSION'
+  | 'SPEED_ANOMALY';
+
+export const PROCTORING_VIOLATION_TYPES: readonly ProctoringViolationType[] = [
+  'FULLSCREEN_EXIT',
+  'TAB_SWITCH',
+  'WINDOW_BLUR',
+  'SPLIT_SCREEN',
+  'COPY_ATTEMPT',
+  'PASTE_ATTEMPT',
+  'DEVTOOLS_SHORTCUT',
+  'MULTI_SESSION',
+  'SPEED_ANOMALY',
+] as const;
+
+export type TrustLevel = 'HIGH' | 'MEDIUM' | 'LOW';
+
+export interface IProctoringLog {
+  type: ProctoringViolationType;
+  message: string;
+  durationSeconds?: number;
+  questionId?: number;
+  timestamp: Date;
+}
+
 export interface IStudentAnswer {
   questionId: number;
   selectedOptionIds?: string[];
@@ -44,9 +77,44 @@ export interface IAttempt extends Document {
   needsManualGrading: boolean;
   teacherFeedback: string;
   gradedAt: Date | null;
+  sessionToken: string;
+  proctoringLogs: IProctoringLog[];
+  violationCount: number;
+  totalAwaySeconds: number;
+  autoSubmittedByViolation: boolean;
+  trustLevel: TrustLevel;
   createdAt: Date;
   updatedAt: Date;
 }
+
+const proctoringLogSchema = new Schema<IProctoringLog>(
+  {
+    type: {
+      type: String,
+      enum: PROCTORING_VIOLATION_TYPES,
+      required: true,
+    },
+    message: {
+      type: String,
+      required: true,
+      maxlength: 300,
+    },
+    durationSeconds: {
+      type: Number,
+      default: undefined,
+    },
+    questionId: {
+      type: Number,
+      default: undefined,
+    },
+    timestamp: {
+      type: Date,
+      required: true,
+      default: Date.now,
+    },
+  },
+  { _id: false }
+);
 
 const studentAnswerSchema = new Schema<IStudentAnswer>(
   {
@@ -158,6 +226,16 @@ const attemptSchema = new Schema<IAttempt>(
     needsManualGrading: { type: Boolean, default: false, index: true },
     teacherFeedback: { type: String, default: '' },
     gradedAt: { type: Date, default: null },
+    sessionToken: { type: String, default: '' },
+    proctoringLogs: { type: [proctoringLogSchema], default: [] },
+    violationCount: { type: Number, default: 0 },
+    totalAwaySeconds: { type: Number, default: 0 },
+    autoSubmittedByViolation: { type: Boolean, default: false },
+    trustLevel: {
+      type: String,
+      enum: ['HIGH', 'MEDIUM', 'LOW'],
+      default: 'HIGH',
+    },
   },
   {
     collection: 'attempts',

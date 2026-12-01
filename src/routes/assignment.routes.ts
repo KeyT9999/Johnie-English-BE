@@ -10,13 +10,25 @@ import {
   getAttemptResult,
   listAssignmentsForUser,
   manualGradeAttempt,
+  reportAttemptViolation,
   startOrResumeAttempt,
   submitAttempt,
+  updateAssignment,
   updateAssignmentStatus,
 } from '../services/assignment.service.js';
 
 export const assignmentRouter = Router();
 export const attemptRouter = Router();
+
+const antiCheatConfigSchema = z.object({
+  mode: z.enum(['RELAXED', 'MONITORED', 'STRICT']).optional(),
+  requireFullscreen: z.boolean().optional(),
+  maxViolations: z.coerce.number().int().min(1).max(20).optional(),
+  shuffleOptions: z.boolean().optional(),
+  shuffleQuestions: z.boolean().optional(),
+  blockCopyPaste: z.boolean().optional(),
+  enableWatermark: z.boolean().optional(),
+});
 
 const createAssignmentSchema = z.object({
   classId: z.string().min(1, 'Vui lòng chọn lớp học'),
@@ -27,6 +39,18 @@ const createAssignmentSchema = z.object({
   dueAt: z.string().nullable().optional(),
   maxAttempts: z.coerce.number().int().min(1).max(20).optional(),
   showAnswersAfterSubmit: z.boolean().optional(),
+  antiCheatConfig: antiCheatConfigSchema.optional(),
+});
+
+const updateAssignmentSchema = z.object({
+  title: z.string().trim().min(1).max(180).optional(),
+  instructions: z.string().trim().max(500).optional(),
+  durationMinutes: z.coerce.number().int().min(5).max(180).optional(),
+  dueAt: z.string().nullable().optional(),
+  maxAttempts: z.coerce.number().int().min(1).max(20).optional(),
+  showAnswersAfterSubmit: z.boolean().optional(),
+  status: z.enum(['ACTIVE', 'CLOSED']).optional(),
+  antiCheatConfig: antiCheatConfigSchema.optional(),
 });
 
 const statusSchema = z.object({
@@ -47,6 +71,33 @@ const answerItemSchema = z.object({
 
 const saveAnswersSchema = z.object({
   answers: z.array(answerItemSchema),
+  flaggedQuestionIds: z.array(z.number().int().positive()).optional(),
+  sessionToken: z.string().max(128).optional(),
+});
+
+const submitAttemptSchema = z.object({
+  answers: z.array(answerItemSchema).optional(),
+  flaggedQuestionIds: z.array(z.number().int().positive()).optional(),
+  sessionToken: z.string().max(128).optional(),
+});
+
+const reportViolationSchema = z.object({
+  type: z.enum([
+    'FULLSCREEN_EXIT',
+    'TAB_SWITCH',
+    'WINDOW_BLUR',
+    'SPLIT_SCREEN',
+    'COPY_ATTEMPT',
+    'PASTE_ATTEMPT',
+    'DEVTOOLS_SHORTCUT',
+    'MULTI_SESSION',
+    'SPEED_ANOMALY',
+  ]),
+  message: z.string().trim().max(300).optional(),
+  durationSeconds: z.coerce.number().min(0).max(86400).optional(),
+  questionId: z.coerce.number().int().positive().optional(),
+  sessionToken: z.string().max(128).optional(),
+  answers: z.array(answerItemSchema).optional(),
   flaggedQuestionIds: z.array(z.number().int().positive()).optional(),
 });
 
@@ -97,6 +148,20 @@ assignmentRouter.patch('/:id/status', requireAuth, requireRole('TEACHER'), async
       status: body.status,
     });
     res.status(200).json({ success: true, data: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+assignmentRouter.patch('/:id', requireAuth, requireRole('TEACHER'), async (req, res, next) => {
+  try {
+    const body = updateAssignmentSchema.parse(req.body);
+    const assignment = await updateAssignment({
+      teacherId: req.authUser!.sub,
+      assignmentId: String(req.params.id),
+      ...body,
+    });
+    res.status(200).json({ success: true, data: { assignment } });
   } catch (err) {
     next(err);
   }
@@ -166,6 +231,27 @@ attemptRouter.put('/:id/answers', requireAuth, async (req, res, next) => {
       attemptId: String(req.params.id),
       answers: body.answers,
       flaggedQuestionIds: body.flaggedQuestionIds,
+      sessionToken: body.sessionToken,
+    });
+    res.status(200).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+});
+
+attemptRouter.post('/:attemptId/violation', requireAuth, async (req, res, next) => {
+  try {
+    const body = reportViolationSchema.parse(req.body);
+    const data = await reportAttemptViolation({
+      studentId: req.authUser!.sub,
+      attemptId: String(req.params.attemptId),
+      type: body.type,
+      message: body.message,
+      durationSeconds: body.durationSeconds,
+      questionId: body.questionId,
+      sessionToken: body.sessionToken,
+      answers: body.answers,
+      flaggedQuestionIds: body.flaggedQuestionIds,
     });
     res.status(200).json({ success: true, data });
   } catch (err) {
@@ -175,12 +261,16 @@ attemptRouter.put('/:id/answers', requireAuth, async (req, res, next) => {
 
 attemptRouter.post('/:id/submit', requireAuth, async (req, res, next) => {
   try {
-    const body = req.body?.answers ? saveAnswersSchema.parse(req.body) : undefined;
+    const body =
+      req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0
+        ? submitAttemptSchema.parse(req.body)
+        : undefined;
     const data = await submitAttempt({
       studentId: req.authUser!.sub,
       attemptId: String(req.params.id),
       answers: body?.answers,
       flaggedQuestionIds: body?.flaggedQuestionIds,
+      sessionToken: body?.sessionToken,
     });
     res.status(200).json({ success: true, data });
   } catch (err) {
